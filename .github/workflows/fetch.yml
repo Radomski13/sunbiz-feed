@@ -1,0 +1,45 @@
+name: Fetch Sunbiz daily filings
+
+on:
+  schedule:
+    - cron: "15 10 * * 1-5"   # 5:15 AM Eastern (standard time), weekdays
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download recent daily files over SFTP and filter them
+        run: |
+          mkdir -p data raw
+          for i in 1 2 3 4 5 6; do
+            d=$(TZ=America/New_York date -d "-$i day" +%Y%m%d)
+            dow=$(TZ=America/New_York date -d "-$i day" +%u)
+            [ "$dow" -ge 6 ] && continue            # skip weekends
+            [ -f "data/${d}c.json" ] && continue    # already done
+            if curl -sS -k -m 300 -u 'Public:PubAccess1845!' \
+                 -o "raw/${d}c.txt" "sftp://sftp.floridados.gov/Public/doc/cor/${d}c.txt"; then
+              if head -c 3 "raw/${d}c.txt" | grep -q '<'; then
+                echo "$d: got HTML, not data" ; continue
+              fi
+              python3 sunbiz_leads.py "raw/${d}c.txt" > "data/${d}c.json"
+              echo "$d: $(python3 -c "import json;print(len(json.load(open('data/${d}c.json'))))") candidates"
+            else
+              echo "$d: no file (holiday or not posted yet)"
+            fi
+          done
+          # keep 30 days of results
+          find data -name '*.json' -mtime +30 -delete || true
+
+      - name: Save results
+        run: |
+          git config user.name "sunbiz-bot"
+          git config user.email "sunbiz-bot@users.noreply.github.com"
+          git add data
+          git diff --cached --quiet || git commit -m "Sunbiz filings $(date +%F)"
+          git push
