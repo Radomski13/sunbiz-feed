@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: sunbiz-fetch
+  cancel-in-progress: false
+
 jobs:
   fetch:
     runs-on: ubuntu-latest
@@ -33,7 +37,8 @@ jobs:
                 echo "$d: $(python3 -c "import json;print(len(json.load(open('data/${d}c.json'))))") candidates"
               fi
               # 2) all Tampa Bay records, raw format, for the storefront opening watch
-              python3 tampabay_filter.py "raw/${d}c.txt" "tampabay/${d}c.txt"
+              #    (if this step ever fails, it must not stop the trade leads above from being saved)
+              python3 tampabay_filter.py "raw/${d}c.txt" "tampabay/${d}c.txt" || { echo "$d: Tampa Bay filter failed"; rm -f "tampabay/${d}c.txt"; }
             else
               echo "$d: no file (holiday or not posted yet)"
             fi
@@ -46,5 +51,11 @@ jobs:
           git config user.name "sunbiz-bot"
           git config user.email "sunbiz-bot@users.noreply.github.com"
           git add data tampabay
-          git diff --cached --quiet || git commit -m "Sunbiz filings $(date +%F)"
-          git push
+          git diff --cached --quiet && exit 0
+          git commit -m "Sunbiz filings $(date +%F)"
+          # if someone pushed while this ran, put our commit on top of theirs and try again
+          for n in 1 2 3; do
+            git pull --rebase -X theirs origin main && git push && exit 0
+            sleep 5
+          done
+          exit 1
