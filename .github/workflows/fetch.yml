@@ -4,58 +4,75 @@ on:
   schedule:
     - cron: "15 10 * * 1-5"   # 5:15 AM Eastern (standard time), weekdays
   workflow_dispatch:
+    inputs:
+      start_date:
+        description: "Backfill from (YYYY-MM-DD). Leave blank for the normal last-6-days run."
+        required: false
+        default: ""
+      end_date:
+        description: "Backfill to (YYYY-MM-DD). Leave blank for the normal last-6-days run."
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
-concurrency:
-  group: sunbiz-fetch
-  cancel-in-progress: false
-
 jobs:
   fetch:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download recent daily files over SFTP and filter them
+      - name: Work out which days to fetch
+        env:
+          START: ${{ github.event.inputs.start_date }}
+          END: ${{ github.event.inputs.end_date }}
         run: |
-          mkdir -p data tampabay raw
-          for i in 1 2 3 4 5 6; do
-            d=$(TZ=America/New_York date -d "-$i day" +%Y%m%d)
-            dow=$(TZ=America/New_York date -d "-$i day" +%u)
-            [ "$dow" -ge 6 ] && continue                                        # skip weekends
-            [ -f "data/${d}c.json" ] && [ -f "tampabay/${d}c.txt" ] && continue  # already done
+          : > days.txt
+          if [ -n "$START" ] && [ -n "$END" ]; then
+            d="$START"
+            while [ "$(date -d "$d" +%Y%m%d)" -le "$(date -d "$END" +%Y%m%d)" ]; do
+              [ "$(date -d "$d" +%u)" -le 5 ] && date -d "$d" +%Y%m%d >> days.txt
+              d=$(date -d "$d + 1 day" +%Y-%m-%d)
+            done
+          else
+            for i in 1 2 3 4 5 6; do
+              dow=$(TZ=America/New_York date -d "-$i day" +%u)
+              [ "$dow" -le 5 ] && TZ=America/New_York date -d "-$i day" +%Y%m%d >> days.txt
+            done
+          fi
+          echo "Days to fetch:"; cat days.txt
+
+      - name: Download over SFTP and filter
+        run: |
+          mkdir -p data raw
+          while read -r d; do
+            [ -f "data/${d}c.json" ] && { echo "$d: already done"; continue; }
             if curl -sS -k -m 300 -u 'Public:PubAccess1845!' \
                  -o "raw/${d}c.txt" "sftp://sftp.floridados.gov/Public/doc/cor/${d}c.txt"; then
               if head -c 3 "raw/${d}c.txt" | grep -q '<'; then
-                echo "$d: got HTML, not data" ; continue
+                echo "$d: got HTML, not data"; continue
               fi
-              # 1) home-service trade leads (unchanged)
-              if [ ! -f "data/${d}c.json" ]; then
-                python3 sunbiz_leads.py "raw/${d}c.txt" > "data/${d}c.json"
-                echo "$d: $(python3 -c "import json;print(len(json.load(open('data/${d}c.json'))))") candidates"
-              fi
-              # 2) all Tampa Bay records, raw format, for the storefront opening watch
-              #    (if this step ever fails, it must not stop the trade leads above from being saved)
-              python3 tampabay_filter.py "raw/${d}c.txt" "tampabay/${d}c.txt" || { echo "$d: Tampa Bay filter failed"; rm -f "tampabay/${d}c.txt"; }
+              python3 sunbiz_leads.py "raw/${d}c.txt" > "data/${d}c.json"
+              echo "$d: $(python3 -c "import json;print(len(json.load(open('data/${d}c.json'))))") candidates"
+              rm -f "raw/${d}c.txt"
             else
-              echo "$d: no file (holiday or not posted yet)"
+              echo "$d: no file (holiday, not posted yet, or no longer on the server)"
             fi
+          done < days.txt
+          # keep about 6 months of results (by the date in the file name)
+          cutoff=$(date -d "-180 days" +%Y%m%d)
+          for f in data/*c.json; do
+            n=$(basename "$f" c.json)
+            [ "$n" -lt "$cutoff" ] && rm -f "$f"
           done
-          # keep 30 days of results
-          find data tampabay -type f -mtime +30 -delete || true
+          true
 
       - name: Save results
         run: |
           git config user.name "sunbiz-bot"
           git config user.email "sunbiz-bot@users.noreply.github.com"
-          git add data tampabay
-          git diff --cached --quiet && exit 0
-          git commit -m "Sunbiz filings $(date +%F)"
-          # if someone pushed while this ran, put our commit on top of theirs and try again
-          for n in 1 2 3; do
-            git pull --rebase -X theirs origin main && git push && exit 0
-            sleep 5
-          done
-          exit 1
+          git add data
+          git diff --cached --quiet || git commit -m "Sunbiz filings $(date +%F)"
+          git push
